@@ -1,0 +1,19 @@
+version: '3.8'
+
+services:
+  postgres_db:
+    image: postgres:16-alpine
+    container_name: telemetry_postgres
+    restart: always
+    environment:
+      POSTGRES_USER: telemetry_admin
+      POSTGRES_PASSWORD: super_secure_password_123
+      POSTGRES_DB: telemetry_pipeline
+    ports:
+      - "5433:5432"   # <-- WE CHANGED THIS LINE
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+volumes:
+  postgres_data:
+    driver: local
