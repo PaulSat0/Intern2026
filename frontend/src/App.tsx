@@ -4,6 +4,7 @@
  * useTelemetry hook:
  *   1. Fetches /api/history to pre-seed the 50-frame sliding-window buffer
  *   2. Opens WebSocket AFTER history loads so live frames append seamlessly
+ * Phase 4: Isolation Forest anomaly detection + System Alarms panel
  */
 
 import { useCallback, useEffect, useRef, useState, type FC, type ReactNode } from 'react';
@@ -21,7 +22,7 @@ import type { TooltipContentProps } from 'recharts/types/component/Tooltip';
 import './index.css';
 
 // ─────────────────────────────────────────────
-//  1. Type Contract — mirrors backend JSON exactly
+//  1. Type Contract — mirrors backend JSON exactly (includes ML fields)
 // ─────────────────────────────────────────────
 interface TelemetryData {
   timestamp_ms:      number;
@@ -35,6 +36,17 @@ interface TelemetryData {
   pid_error:         number;
   alert_active:      boolean;
   connected_clients: number;
+  anomaly_score:     number;   // ← NEW: Isolation Forest score [0,1]
+  is_anomaly:        boolean;  // ← NEW: true when model flags this frame
+}
+
+// Alarm log entry stamped when is_anomaly fires
+interface AlarmEntry {
+  id:           number;
+  timestamp_ms: number;
+  tick_index:   number;
+  anomaly_score: number;
+  primary_metric: number;
 }
 
 type ConnectionStatus = 'CONNECTING' | 'LIVE' | 'DISCONNECTED';
@@ -49,18 +61,21 @@ type ConnectionStatus = 'CONNECTING' | 'LIVE' | 'DISCONNECTED';
 //  CRITICAL: ref maintains 50-frame history; only ONE setState per tick.
 // ─────────────────────────────────────────────
 const HISTORY_SIZE  = 50;
+const MAX_ALARMS    = 20;       // max alarm log entries to keep in memory
 const WS_URL        = 'ws://localhost:8000/ws/telemetry';
 const HISTORY_URL   = 'http://localhost:8000/api/history';
 
 function useTelemetry() {
   // Mutable sliding window — never triggers re-render on its own
-  const historyRef = useRef<TelemetryData[]>([]);
-  const wsRef      = useRef<WebSocket | null>(null);
+  const historyRef  = useRef<TelemetryData[]>([]);
+  const wsRef       = useRef<WebSocket | null>(null);
+  const alarmIdRef  = useRef(0);
 
   // Minimal reactive state (one setState per incoming frame)
   const [latest,  setLatest]  = useState<TelemetryData | null>(null);
   const [history, setHistory] = useState<TelemetryData[]>([]);
   const [status,  setStatus]  = useState<ConnectionStatus>('CONNECTING');
+  const [alarms,  setAlarms]  = useState<AlarmEntry[]>([]);
 
   // ── WebSocket connector (called AFTER history is loaded) ───────────
   const openWebSocket = useCallback(() => {
@@ -83,6 +98,21 @@ function useTelemetry() {
       // Single state commit per tick — React batches these automatically
       setLatest(data);
       setHistory([...buf]); // shallow-copy to satisfy referential equality
+
+      // Append to alarm log if the ML model flags an anomaly
+      if (data.is_anomaly) {
+        setAlarms(prev => {
+          const entry: AlarmEntry = {
+            id:            ++alarmIdRef.current,
+            timestamp_ms:  data.timestamp_ms,
+            tick_index:    data.tick_index,
+            anomaly_score: data.anomaly_score,
+            primary_metric: data.primary_metric,
+          };
+          // Keep the newest MAX_ALARMS entries; newest at top
+          return [entry, ...prev].slice(0, MAX_ALARMS);
+        });
+      }
     };
 
     ws.onclose = () => { setStatus('DISCONNECTED'); wsRef.current = null; };
@@ -106,11 +136,8 @@ function useTelemetry() {
         if (res.ok) {
           const records: TelemetryData[] = await res.json();
           if (!cancelled && records.length > 0) {
-            // Seed the mutable buffer with the last HISTORY_SIZE records
             const seeded = records.slice(-HISTORY_SIZE);
             historyRef.current = [...seeded];
-
-            // Commit initial state — charts are fully populated immediately
             setHistory([...seeded]);
             setLatest(seeded[seeded.length - 1]);
             console.log(`[history] Seeded ${seeded.length} frames from DB.`);
@@ -119,7 +146,6 @@ function useTelemetry() {
           console.warn(`[history] GET /api/history returned ${res.status}; starting fresh.`);
         }
       } catch (err) {
-        // DB not ready yet — proceed with empty buffer
         console.warn('[history] Fetch failed, starting with empty buffer:', err);
       }
 
@@ -144,7 +170,7 @@ function useTelemetry() {
     return () => clearTimeout(id);
   }, [status, openWebSocket]);
 
-  return { latest, history, status, sendCommand };
+  return { latest, history, status, sendCommand, alarms };
 }
 
 // ─────────────────────────────────────────────
@@ -363,11 +389,167 @@ const ControlPanel: FC<ControlPanelProps> = ({ mode, setpoint, onSetpoint, onMod
   );
 };
 
+// ─────────────────────────────────────────────
+//  Anomaly Score Gauge — horizontal bar [0, 1]
+// ─────────────────────────────────────────────
+interface AnomalyGaugeProps { score: number; isAnomaly: boolean }
+const AnomalyGauge: FC<AnomalyGaugeProps> = ({ score, isAnomaly }) => {
+  const pct = Math.round(score * 100);
+  const color = isAnomaly
+    ? 'var(--accent-rose)'
+    : score > 0.4
+    ? 'var(--accent-amber)'
+    : 'var(--accent-emerald)';
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
+        <span className="gauge-label">Anomaly Score</span>
+        <span
+          className="gauge-value"
+          style={{ fontSize: '1.1rem', color }}
+        >
+          {score.toFixed(3)}
+          {isAnomaly && (
+            <span style={{
+              marginLeft: 8,
+              fontSize: '0.6rem',
+              fontWeight: 700,
+              letterSpacing: '0.08em',
+              color: 'var(--accent-rose)',
+              animation: 'blink 0.8s step-end infinite',
+            }}>
+              ANOMALY
+            </span>
+          )}
+        </span>
+      </div>
+      <div className="gauge-track">
+        <div
+          className="gauge-fill"
+          style={{
+            width: `${pct}%`,
+            background: `linear-gradient(90deg, var(--accent-emerald), ${color})`,
+            transition: 'width 0.18s cubic-bezier(0.22,1,0.36,1)',
+          }}
+        />
+      </div>
+      <div className="gauge-ticks">
+        {['0', '0.25', '0.50', '0.75', '1.0'].map(t => (
+          <span key={t} className="gauge-tick-label">{t}</span>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+// ─────────────────────────────────────────────
+//  System Alarms Panel
+// ─────────────────────────────────────────────
+interface AlarmsPanelProps { alarms: AlarmEntry[]; isAnomaly: boolean }
+const AlarmsPanel: FC<AlarmsPanelProps> = ({ alarms, isAnomaly }) => (
+  <div className="card fade-in" style={{ borderColor: isAnomaly ? 'rgba(244,63,94,0.4)' : undefined }}>
+    <div className="card-title">
+      <span className="card-title-dot" style={{ background: 'var(--accent-rose)' }} />
+      System Alarms
+      {isAnomaly && (
+        <span style={{
+          marginLeft: 'auto',
+          fontSize: '0.6rem',
+          fontWeight: 700,
+          color: 'var(--accent-rose)',
+          letterSpacing: '0.08em',
+          animation: 'blink 0.8s step-end infinite',
+        }}>
+          ⚠ FAULT DETECTED
+        </span>
+      )}
+    </div>
+
+    {alarms.length === 0 ? (
+      <div style={{
+        textAlign: 'center',
+        padding: '1.5rem 0',
+        color: 'var(--text-muted)',
+        fontSize: '0.75rem',
+      }}>
+        <div style={{ fontSize: '1.5rem', marginBottom: 6 }}>✅</div>
+        No anomalies detected
+      </div>
+    ) : (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '220px', overflowY: 'auto' }}>
+        {alarms.map(alarm => (
+          <div
+            key={alarm.id}
+            className="alarm-entry"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '10px',
+              padding: '6px 10px',
+              borderRadius: 'var(--radius-sm)',
+              background: 'rgba(244,63,94,0.07)',
+              border: '1px solid rgba(244,63,94,0.2)',
+              fontSize: '0.68rem',
+            }}
+          >
+            <span style={{ color: 'var(--accent-rose)', fontSize: '0.85rem', flexShrink: 0 }}>⚡</span>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{
+                fontFamily: 'var(--font-mono)',
+                color: 'var(--text-primary)',
+                fontWeight: 600,
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+              }}>
+                Tick #{alarm.tick_index.toLocaleString()} — Temp {alarm.primary_metric.toFixed(1)}°C
+              </div>
+              <div style={{ color: 'var(--text-muted)', marginTop: 1 }}>
+                {new Date(alarm.timestamp_ms).toLocaleTimeString()}
+              </div>
+            </div>
+            <span style={{
+              fontFamily: 'var(--font-mono)',
+              color: 'var(--accent-rose)',
+              fontWeight: 700,
+              flexShrink: 0,
+            }}>
+              {alarm.anomaly_score.toFixed(3)}
+            </span>
+          </div>
+        ))}
+      </div>
+    )}
+  </div>
+);
+
 // Recharts shared axis / grid style
 const AXIS_STYLE = { fill: 'var(--text-muted)', fontSize: 10, fontFamily: 'var(--font-mono)' };
 const GRID_STYLE = { stroke: 'rgba(255,255,255,0.05)' };
 
-// Chart 1 — Primary metric vs Setpoint
+// ─────────────────────────────────────────────
+//  Anomaly dot renderer for Recharts
+//  Renders a prominent red circle on anomalous points, nothing otherwise.
+// ─────────────────────────────────────────────
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function AnomalyDot(props: any) {
+  const { cx, cy, payload } = props as { cx: number; cy: number; payload: TelemetryData };
+  if (!payload?.is_anomaly) return null;
+  return (
+    <circle
+      cx={cx}
+      cy={cy}
+      r={5}
+      fill="#f43f5e"
+      stroke="#fff"
+      strokeWidth={1.5}
+      opacity={0.92}
+    />
+  );
+}
+
+// Chart 1 — Primary metric vs Setpoint (with anomaly dots)
 interface Chart1Props { data: TelemetryData[] }
 const TemperatureChart: FC<Chart1Props> = ({ data }) => (
   <div className="chart-card">
@@ -381,6 +563,10 @@ const TemperatureChart: FC<Chart1Props> = ({ data }) => (
         <div className="legend-item">
           <div className="legend-dot" style={{ background: 'var(--chart-setpoint)' }} />
           Setpoint
+        </div>
+        <div className="legend-item">
+          <div className="legend-dot" style={{ background: '#f43f5e', width: 10, height: 10, borderRadius: '50%', border: '1.5px solid #fff' }} />
+          Anomaly
         </div>
       </div>
     </div>
@@ -397,7 +583,7 @@ const TemperatureChart: FC<Chart1Props> = ({ data }) => (
           name="Primary"
           stroke="var(--chart-primary)"
           strokeWidth={2}
-          dot={false}
+          dot={AnomalyDot}
           isAnimationActive={false}
           activeDot={{ r: 4, strokeWidth: 0, fill: 'var(--chart-primary)' }}
         />
@@ -417,7 +603,7 @@ const TemperatureChart: FC<Chart1Props> = ({ data }) => (
   </div>
 );
 
-// Chart 2 — Vibration vs Secondary (Pressure)
+// Chart 2 — Vibration vs Secondary (Pressure) (with anomaly dots)
 interface Chart2Props { data: TelemetryData[] }
 const VibrationChart: FC<Chart2Props> = ({ data }) => (
   <div className="chart-card">
@@ -431,6 +617,10 @@ const VibrationChart: FC<Chart2Props> = ({ data }) => (
         <div className="legend-item">
           <div className="legend-dot" style={{ background: 'var(--chart-pressure)' }} />
           Pressure
+        </div>
+        <div className="legend-item">
+          <div className="legend-dot" style={{ background: '#f43f5e', width: 10, height: 10, borderRadius: '50%', border: '1.5px solid #fff' }} />
+          Anomaly
         </div>
       </div>
     </div>
@@ -447,7 +637,7 @@ const VibrationChart: FC<Chart2Props> = ({ data }) => (
           name="Vibration"
           stroke="var(--chart-vibration)"
           strokeWidth={2}
-          dot={false}
+          dot={AnomalyDot}
           isAnimationActive={false}
           activeDot={{ r: 4, strokeWidth: 0, fill: 'var(--chart-vibration)' }}
         />
@@ -481,7 +671,7 @@ const Section: FC<{ title: string; dot: string; children: ReactNode }> = ({ titl
 //  5. Root App Component
 // ─────────────────────────────────────────────
 export default function App() {
-  const { latest, history, status, sendCommand } = useTelemetry();
+  const { latest, history, status, sendCommand, alarms } = useTelemetry();
 
   const handleSetpoint = (value: number) => {
     sendCommand({ command: 'SET_SETPOINT', value });
@@ -504,6 +694,8 @@ export default function App() {
     pid_error:         0,
     alert_active:      false,
     connected_clients: 0,
+    anomaly_score:     0,
+    is_anomaly:        false,
   };
 
   return (
@@ -527,7 +719,7 @@ export default function App() {
         </div>
       </header>
 
-      {/* ── Alert Banner ── */}
+      {/* ── Alert Banner (rule-based) ── */}
       {d.alert_active && (
         <div className="alert-banner" role="alert" aria-live="assertive">
           <span className="alert-icon">⚠</span>
@@ -535,6 +727,27 @@ export default function App() {
             System Alert — Primary Metric Critical or Vibration Threshold Exceeded
           </span>
           <span className="alert-badge">ALERT ACTIVE</span>
+        </div>
+      )}
+
+      {/* ── Anomaly Banner (ML) ── */}
+      {d.is_anomaly && (
+        <div
+          className="alert-banner"
+          role="alert"
+          aria-live="assertive"
+          style={{
+            background: 'linear-gradient(90deg, rgba(139,92,246,0.18), rgba(244,63,94,0.12))',
+            borderBottomColor: 'rgba(139,92,246,0.4)',
+          }}
+        >
+          <span className="alert-icon">🤖</span>
+          <span className="alert-text" style={{ color: '#c4b5fd' }}>
+            ML Anomaly Detected — Isolation Forest Score: {d.anomaly_score.toFixed(3)}
+          </span>
+          <span className="alert-badge" style={{ color: 'var(--accent-violet)', borderColor: 'rgba(139,92,246,0.4)', background: 'rgba(139,92,246,0.15)' }}>
+            ANOMALY
+          </span>
         </div>
       )}
 
@@ -589,6 +802,15 @@ export default function App() {
             <ActuatorGauge value={d.actuator_output} pidError={d.pid_error} />
           </Section>
 
+          {/* ML Anomaly Score */}
+          <Section title="ML Anomaly Detection" dot="var(--accent-violet)">
+            <AnomalyGauge score={d.anomaly_score} isAnomaly={d.is_anomaly} />
+            <div style={{ marginTop: '0.75rem', fontSize: '0.6rem', color: 'var(--text-muted)', lineHeight: 1.6 }}>
+              Isolation Forest trained on historical baseline.<br />
+              Score &gt;0.5 → anomalous. Red dots = flagged frames.
+            </div>
+          </Section>
+
           {/* Control Panel */}
           <Section title="Control Panel" dot="var(--accent-violet)">
             <ControlPanel
@@ -604,6 +826,8 @@ export default function App() {
         <div className="right-column">
           <TemperatureChart data={history} />
           <VibrationChart   data={history} />
+          {/* System Alarms Panel */}
+          <AlarmsPanel alarms={alarms} isAnomaly={d.is_anomaly} />
         </div>
       </main>
     </div>
