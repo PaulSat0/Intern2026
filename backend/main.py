@@ -7,6 +7,7 @@ asyncpg + PostgreSQL persistence | Isolation Forest anomaly detection
 import asyncio
 import json
 import math
+import os
 import random
 import time
 from contextlib import asynccontextmanager
@@ -40,9 +41,12 @@ IF_MIN_TRAIN_ROWS   = 50
 # Feature columns used for inference
 IF_FEATURES         = ["primary_metric", "secondary_metric", "system_vibration"]
 
-DATABASE_URL = (
+# DATABASE_URL can be overridden via environment variable.
+# Defaults to localhost:5433 for local development without Docker.
+DATABASE_URL = os.environ.get(
+    "DATABASE_URL",
     "postgresql://telemetry_admin:super_secure_password_123"
-    "@localhost:5433/telemetry_pipeline"
+    "@localhost:5433/telemetry_pipeline",
 )
 
 # ─────────────────────────────────────────────
@@ -568,7 +572,9 @@ app = FastAPI(title="Telemetry Streaming Platform", version="3.0.0", lifespan=li
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-        "http://localhost:5173",
+        "http://localhost",          # Nginx in Docker (port 80)
+        "http://localhost:80",
+        "http://localhost:5173",     # Vite dev server
         "http://localhost:5174",
         "http://127.0.0.1:5173",
         "http://127.0.0.1:5174",

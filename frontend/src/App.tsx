@@ -62,8 +62,10 @@ type ConnectionStatus = 'CONNECTING' | 'LIVE' | 'DISCONNECTED';
 // ─────────────────────────────────────────────
 const HISTORY_SIZE  = 50;
 const MAX_ALARMS    = 20;       // max alarm log entries to keep in memory
-const WS_URL        = 'ws://localhost:8000/ws/telemetry';
-const HISTORY_URL   = 'http://localhost:8000/api/history';
+// Relative URLs — Nginx (Docker) or Vite dev-proxy both handle the routing.
+// WebSocket must use the same host/port the browser loaded the page from.
+const HISTORY_URL   = '/api/history';
+const WS_URL        = `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}/ws/telemetry`;
 
 function useTelemetry() {
   // Mutable sliding window — never triggers re-render on its own

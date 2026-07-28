@@ -1,19 +1,71 @@
-version: '3.8'
+# ─────────────────────────────────────────────────────────────────────────────
+#  TelemetryOS — Full Stack Docker Compose
+#  Single command: docker compose up --build
+#
+#  Services:
+#    postgres_db  — PostgreSQL 16 (persistent volume)
+#    backend      — FastAPI + asyncpg + Isolation Forest (port 8000, internal)
+#    frontend     — React 19 built by Vite, served by Nginx (port 80)
+# ─────────────────────────────────────────────────────────────────────────────
 
 services:
+
+  # ── PostgreSQL ──────────────────────────────────────────────────────────────
   postgres_db:
     image: postgres:16-alpine
     container_name: telemetry_postgres
-    restart: always
+    restart: unless-stopped
     environment:
-      POSTGRES_USER: telemetry_admin
+      POSTGRES_USER:     telemetry_admin
       POSTGRES_PASSWORD: super_secure_password_123
-      POSTGRES_DB: telemetry_pipeline
+      POSTGRES_DB:       telemetry_pipeline
     ports:
-      - "5433:5432"   # <-- WE CHANGED THIS LINE
+      - "5433:5432"           # also expose locally for psql / pgAdmin access
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U telemetry_admin -d telemetry_pipeline"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
 
+  # ── FastAPI Backend ─────────────────────────────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: telemetry_backend
+    restart: unless-stopped
+    environment:
+      # Points to the postgres_db service name — Docker DNS resolves this
+      DATABASE_URL: postgresql://telemetry_admin:super_secure_password_123@postgres_db:5432/telemetry_pipeline
+    ports:
+      - "8000:8000"           # also expose directly for curl / Swagger UI
+    depends_on:
+      postgres_db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  # ── React + Nginx Frontend ──────────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: telemetry_frontend
+    restart: unless-stopped
+    ports:
+      - "80:80"               # dashboard at http://localhost
+    depends_on:
+      backend:
+        condition: service_healthy
+
+# ── Named Volumes ───────────────────────────────────────────────────────────
 volumes:
   postgres_data:
     driver: local
